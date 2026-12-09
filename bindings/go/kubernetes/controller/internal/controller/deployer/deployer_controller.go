@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/sync/errgroup"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -46,9 +48,11 @@ import (
 	"ocm.software/open-component-model/bindings/go/kubernetes/controller/internal/serviceaccount"
 	"ocm.software/open-component-model/bindings/go/kubernetes/controller/internal/setup"
 	"ocm.software/open-component-model/bindings/go/kubernetes/controller/internal/status"
+	"ocm.software/open-component-model/bindings/go/kubernetes/controller/internal/telemetry"
 	"ocm.software/open-component-model/bindings/go/kubernetes/controller/internal/util"
 	"ocm.software/open-component-model/bindings/go/kubernetes/controller/internal/verification"
 	"ocm.software/open-component-model/bindings/go/kubernetes/controller/pkg/configuration"
+	"ocm.software/open-component-model/bindings/go/oci"
 	ociaccess "ocm.software/open-component-model/bindings/go/oci/spec/access"
 	ociv1 "ocm.software/open-component-model/bindings/go/oci/spec/access/v1"
 	"ocm.software/open-component-model/bindings/go/plugin/manager"
@@ -703,6 +707,13 @@ func (r *Reconciler) DownloadResourceWithOCM(
 	cfg *configuration.Configuration,
 	pm *manager.PluginManager,
 ) (objs []*unstructured.Unstructured, err error) {
+	ctx, span := telemetry.Tracer().Start(ctx, telemetry.SpanDownloadResource, trace.WithAttributes(
+		attribute.String(oci.AttrComponentName, componentDescriptor.Component.Name),
+		attribute.String(oci.AttrComponentVersion, componentDescriptor.Component.Version),
+	))
+	defer span.End()
+	defer func() { telemetry.FailSpan(span, err) }()
+
 	resourceBlob, err := r.downloadResourceBlob(ctx, repoResolver, componentDescriptor, resource, cfg, pm)
 	if err != nil {
 		return nil, fmt.Errorf("failed to download resource: %w", err)

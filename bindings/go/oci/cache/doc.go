@@ -86,4 +86,32 @@
 //     without a re-hash.
 //   - [ReferenceCache] trusts upstream's resolved descriptor and
 //     records it verbatim.
+//
+// Telemetry:
+//
+//   - Both caches record metrics and spans through the OpenTelemetry
+//     API only. The program that embeds the cache builds the SDK and
+//     the exporters and passes the providers in [Options]. A nil
+//     provider records nothing and costs nothing; the global
+//     providers are not used.
+//   - [BlobCache] records [MetricBlobFetches], [MetricBlobEvictions],
+//     [MetricBlobSize] and [MetricBlobEntries]; [ReferenceCache]
+//     records [MetricReferenceLookups]. Each [BlobCache.Fetch] and
+//     [ReferenceCache.Resolve] starts a span named [SpanBlobFetch] or
+//     [SpanReferenceResolve] with [AttrCacheResult]. The digest and
+//     the media type go on spans only, never on a metric.
+//   - A [BlobCache] registers a callback for its size and entry count
+//     on the meter provider and never removes it, so build one cache
+//     per provider for the life of the process.
+//
+// For example, with mp and tp from the SDK of the program:
+//
+//	blobs, err := cache.NewBlobCache(cache.Options{
+//		Dir:            dir,
+//		MeterProvider:  mp,
+//		TracerProvider: tp,
+//	})
+//	if err != nil {
+//		return fmt.Errorf("create blob cache: %w", err)
+//	}
 package cache

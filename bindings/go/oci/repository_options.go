@@ -8,6 +8,7 @@ import (
 	ociImageSpecV1 "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/oras-project/oras-go/v3"
 	slogcontext "github.com/veqryn/slog-context"
+	"go.opentelemetry.io/otel/trace"
 
 	v2 "ocm.software/open-component-model/bindings/go/descriptor/v2"
 	"ocm.software/open-component-model/bindings/go/oci/internal/log"
@@ -62,6 +63,11 @@ type RepositoryOptions struct {
 	// to discourage reliance on global access references.
 	// Set to GlobalAccessPolicyAuto to auto-detect based on the storage backend.
 	GlobalAccessPolicy GlobalAccessPolicy
+
+	// TracerProvider creates the spans of the repository reads.
+	// If not provided, no spans are recorded. The global provider is not used,
+	// so a library user who sets nothing pays nothing.
+	TracerProvider trace.TracerProvider
 }
 
 // ReferrerTrackingPolicy defines how OCI referrers are used in the repository.
@@ -167,6 +173,13 @@ func WithGlobalAccessPolicy(policy GlobalAccessPolicy) RepositoryOption {
 	}
 }
 
+// WithTracerProvider sets the tracer provider for the spans of the repository reads.
+func WithTracerProvider(tp trace.TracerProvider) RepositoryOption {
+	return func(o *RepositoryOptions) {
+		o.TracerProvider = tp
+	}
+}
+
 // NewRepository creates a new Repository instance with the given options.
 func NewRepository(opts ...RepositoryOption) (*Repository, error) {
 	options := &RepositoryOptions{}
@@ -229,5 +242,6 @@ func NewRepository(opts ...RepositoryOption) (*Repository, error) {
 		unmarshalDescriptorFunc:     options.DescriptorUnmarshalFunc,
 		tempDir:                     options.TempDir,
 		globalAccessPolicy:          options.GlobalAccessPolicy,
+		tracer:                      newTracer(options.TracerProvider),
 	}, nil
 }

@@ -15,6 +15,7 @@ import (
 	ociImageSpecV1 "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/oras-project/oras-go/v3/content"
 	slogcontext "github.com/veqryn/slog-context"
+	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/sync/errgroup"
 
 	descriptor "ocm.software/open-component-model/bindings/go/descriptor/runtime"
@@ -201,8 +202,8 @@ It is used to store the component descriptor manifest and other related blob man
 // getDescriptorFromStore retrieves a component descriptor from a given Store using the provided reference.
 // Every node from the artifact reference resolves to down to the descriptor layer is verified
 // against its digest, so the descriptor is bound to the digest of that artifact.
-func getDescriptorFromStore(ctx context.Context, store spec.Store, reference string, unmarshal ocidescriptor.UnmarshalFunc) (desc *descriptor.Descriptor, manifestRef *ociImageSpecV1.Manifest, index *ociImageSpecV1.Index, err error) {
-	manifest, index, err := getDescriptorOCIImageManifest(ctx, store, reference)
+func getDescriptorFromStore(ctx context.Context, tracer trace.Tracer, store spec.Store, reference string, unmarshal ocidescriptor.UnmarshalFunc) (desc *descriptor.Descriptor, manifestRef *ociImageSpecV1.Manifest, index *ociImageSpecV1.Index, err error) {
+	manifest, index, err := getDescriptorOCIImageManifest(ctx, tracer, store, reference)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("failed to get manifest: %w", err)
 	}

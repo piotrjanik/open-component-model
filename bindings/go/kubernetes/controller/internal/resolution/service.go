@@ -4,12 +4,15 @@ import (
 	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/hashicorp/golang-lru/v2/expirable"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	genericv1 "ocm.software/open-component-model/bindings/go/configuration/generic/v1/spec"
@@ -17,8 +20,10 @@ import (
 	descriptor "ocm.software/open-component-model/bindings/go/descriptor/runtime"
 	v2 "ocm.software/open-component-model/bindings/go/descriptor/v2"
 	"ocm.software/open-component-model/bindings/go/kubernetes/controller/internal/setup"
+	"ocm.software/open-component-model/bindings/go/kubernetes/controller/internal/telemetry"
 	"ocm.software/open-component-model/bindings/go/kubernetes/controller/internal/verification"
 	"ocm.software/open-component-model/bindings/go/kubernetes/controller/pkg/configuration"
+	"ocm.software/open-component-model/bindings/go/oci"
 	ocirepository "ocm.software/open-component-model/bindings/go/oci/spec/repository"
 	"ocm.software/open-component-model/bindings/go/plugin/manager"
 	"ocm.software/open-component-model/bindings/go/repository/component/resolvers"
@@ -76,7 +81,19 @@ func (r *Resolver) RepositoryResolver(ctx context.Context, opts *Options) (resol
 
 // GetComponentVersion fetches a component version and verifies it as requested.
 // A component version that is not safely digestible is returned together with an ErrNotSafelyDigestible error.
-func (r *Resolver) GetComponentVersion(ctx context.Context, opts *Options, verify Verification, component, version string) (*descriptor.Descriptor, error) {
+func (r *Resolver) GetComponentVersion(ctx context.Context, opts *Options, verify Verification, component, version string) (_ *descriptor.Descriptor, err error) {
+	ctx, span := telemetry.Tracer().Start(ctx, telemetry.SpanResolveComponentVersion, trace.WithAttributes(
+		attribute.String(oci.AttrComponentName, component),
+		attribute.String(oci.AttrComponentVersion, version),
+	))
+	defer span.End()
+	defer func() {
+		// The descriptor is still returned and callers go on with it, so the span does not show a failure.
+		if !errors.Is(err, ErrNotSafelyDigestible) {
+			telemetry.FailSpan(span, err)
+		}
+	}()
+
 	resolved, err := r.provider(ctx, opts)
 	if err != nil {
 		return nil, err

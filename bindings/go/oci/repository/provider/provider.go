@@ -11,6 +11,8 @@ import (
 	"sync"
 
 	"github.com/oras-project/oras-go/v3/registry/remote/auth"
+	"go.opentelemetry.io/otel/metric"
+	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/sync/singleflight"
 
 	ocmhttp "ocm.software/open-component-model/bindings/go/http"
@@ -96,6 +98,11 @@ type CachingComponentVersionRepositoryProvider struct {
 	// resolved under a different credential set.
 	referenceCacheOpts *cache.Options
 
+	// meterProvider and tracerProvider are passed to the URL resolver and the
+	// repositories; nil records nothing.
+	meterProvider  metric.MeterProvider
+	tracerProvider trace.TracerProvider
+
 	// sharedBlobCache is the single process-wide BlobCache shared across all
 	// credential scopes. Initialised lazily on first use via [sync.OnceValue].
 	sharedBlobCache func() *cache.BlobCache
@@ -141,8 +148,10 @@ func NewComponentVersionRepositoryProvider(opts ...Option) *CachingComponentVers
 		),
 		httpConfig:         options.HTTPConfig,
 		tempDir:            options.TempDir,
-		blobCacheOpts:      applyCacheConfig(options.BlobCacheOptions, options.CacheConfig),
-		referenceCacheOpts: applyCacheConfig(options.ReferenceCacheOptions, options.CacheConfig),
+		blobCacheOpts:      applyTelemetry(applyCacheConfig(options.BlobCacheOptions, options.CacheConfig), options),
+		referenceCacheOpts: applyTelemetry(applyCacheConfig(options.ReferenceCacheOptions, options.CacheConfig), options),
+		meterProvider:      options.MeterProvider,
+		tracerProvider:     options.TracerProvider,
 	}
 	// Wire the shared blob cache constructor now that prov exists so the
 	// closure can read its final field values. sync.OnceValue guarantees
@@ -203,6 +212,7 @@ func (b *CachingComponentVersionRepositoryProvider) GetComponentVersionRepositor
 	opts := []oci.RepositoryOption{
 		oci.WithTempDir(b.tempDir),
 		oci.WithCreator(b.creator),
+		oci.WithTracerProvider(b.tracerProvider),
 	}
 
 	switch obj := obj.(type) {
@@ -224,6 +234,7 @@ func (b *CachingComponentVersionRepositoryProvider) GetComponentVersionRepositor
 		if b.httpConfig != nil {
 			resolverOpts = append(resolverOpts, urlresolver.WithHTTPConfig(b.httpConfig))
 		}
+		resolverOpts = append(resolverOpts, urlresolver.WithMeterProvider(b.meterProvider), urlresolver.WithTracerProvider(b.tracerProvider))
 		if bc := b.getOrCreateBlobCache(); bc != nil {
 			resolverOpts = append(resolverOpts, urlresolver.WithBlobCache(bc))
 		}

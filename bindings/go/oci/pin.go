@@ -74,7 +74,7 @@ func (repo *Repository) readComponentVersion(ctx context.Context, component, ver
 		if err != nil {
 			return nil, err
 		}
-		desc, manifest, index, err := getDescriptorFromStore(ctx, store, reference, repo.unmarshalDescriptorFunc)
+		desc, manifest, index, err := getDescriptorFromStore(ctx, repo.tracer, store, reference, repo.unmarshalDescriptorFunc)
 		if err != nil {
 			return nil, err
 		}
@@ -85,7 +85,7 @@ func (repo *Repository) readComponentVersion(ctx context.Context, component, ver
 	if err != nil {
 		return nil, err
 	}
-	desc, manifest, index, err := getDescriptorFromStore(ctx, store, reference, repo.unmarshalDescriptorFunc)
+	desc, manifest, index, err := getDescriptorFromStore(ctx, repo.tracer, store, reference, repo.unmarshalDescriptorFunc)
 	if err != nil {
 		if errors.Is(err, errdef.ErrNotFound) {
 			return nil, repo.pinNotFoundError(ctx, pin, version, err)

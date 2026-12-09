@@ -8,6 +8,9 @@ import (
 	"os"
 	"path/filepath"
 
+	"go.opentelemetry.io/otel/metric"
+	"go.opentelemetry.io/otel/trace"
+
 	checksumhttpv1alpha1 "ocm.software/open-component-model/bindings/go/configuration/checksum/http/v1alpha1/spec"
 	filesystemv1alpha1 "ocm.software/open-component-model/bindings/go/configuration/filesystem/v1alpha1/spec"
 	genericv1 "ocm.software/open-component-model/bindings/go/configuration/generic/v1/spec"
@@ -46,9 +49,13 @@ type PluginOptions struct {
 	TempDir string
 	// BlobCache is the OCI blob cache shared by every plugin manager of the process.
 	BlobCache *ocicache.BlobCache
+	// MeterProvider records the OCI registry request metrics. Nil disables them.
+	MeterProvider metric.MeterProvider
+	// TracerProvider records the OCI repository and registry request spans. Nil disables them.
+	TracerProvider trace.TracerProvider
 }
 
-// PluginOption configures [NewPluginManager].
+// PluginOption configures [NewPluginManager] and [NewBlobCache].
 type PluginOption func(*PluginOptions)
 
 // WithTempDir sets the root for ephemeral files written by plugins.
@@ -66,14 +73,37 @@ func WithBlobCache(bc *ocicache.BlobCache) PluginOption {
 	}
 }
 
+// WithMeterProvider passes the process's meter provider to the OCI repository provider or the blob cache.
+func WithMeterProvider(mp metric.MeterProvider) PluginOption {
+	return func(o *PluginOptions) {
+		o.MeterProvider = mp
+	}
+}
+
+// WithTracerProvider passes the process's tracer provider to the OCI repository provider or the blob cache.
+func WithTracerProvider(tp trace.TracerProvider) PluginOption {
+	return func(o *PluginOptions) {
+		o.TracerProvider = tp
+	}
+}
+
 // NewBlobCache creates the blob cache to pass to [WithBlobCache]. There is no reference cache:
 // it never serves tag lookups from cache, and those are what the controller resolves.
 // A nil cfg uses the cache defaults.
-func NewBlobCache(tempDir string, cfg *ocicachev1alpha1.Config) (*ocicache.BlobCache, error) {
+// [WithMeterProvider] and [WithTracerProvider] turn on the cache metrics and spans; other options are ignored.
+func NewBlobCache(tempDir string, cfg *ocicachev1alpha1.Config, pluginOpts ...PluginOption) (*ocicache.BlobCache, error) {
+	options := &PluginOptions{}
+	for _, opt := range pluginOpts {
+		opt(options)
+	}
 	if tempDir == "" {
 		tempDir = os.TempDir()
 	}
-	opts := ocicache.Options{Dir: filepath.Join(tempDir, "ocm-oci-cas")}
+	opts := ocicache.Options{
+		Dir:            filepath.Join(tempDir, "ocm-oci-cas"),
+		MeterProvider:  options.MeterProvider,
+		TracerProvider: options.TracerProvider,
+	}
 	if cfg != nil {
 		opts.RemotePolicy = ocicache.RemotePolicy(cfg.RemotePolicy)
 	}
@@ -108,6 +138,8 @@ func NewPluginManager(ctx context.Context, cfg *genericv1.Config, logger *slog.L
 		provider.WithUserAgent(creator),
 		provider.WithTempDir(options.TempDir),
 		provider.WithHTTPConfig(httpCfg),
+		provider.WithMeterProvider(options.MeterProvider),
+		provider.WithTracerProvider(options.TracerProvider),
 	}
 	if options.BlobCache != nil {
 		providerOpts = append(providerOpts, provider.WithBlobCache(options.BlobCache))

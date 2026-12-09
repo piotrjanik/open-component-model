@@ -2,6 +2,8 @@ package url
 
 import (
 	"github.com/oras-project/oras-go/v3/registry/remote"
+	"go.opentelemetry.io/otel/metric"
+	"go.opentelemetry.io/otel/trace"
 
 	httpv1alpha1 "ocm.software/open-component-model/bindings/go/http/spec/config/v1alpha1"
 	"ocm.software/open-component-model/bindings/go/oci/cache"
@@ -106,5 +108,35 @@ func WithChunkedPush(chunkSize, threshold int64) Option {
 	return OptionFunc(func(resolver *CachingResolver) {
 		resolver.chunkSize = chunkSize
 		resolver.chunkThreshold = threshold
+	})
+}
+
+// WithMeterProvider records [MetricRegistryRequests] and the otelhttp
+// duration histogram for the requests of the base client. A nil provider
+// records nothing.
+//
+// One count is one round trip of the base client's transport. The wrapper
+// sits outside the retry transport of the OCM HTTP client, so a request
+// retried on 429 or 5xx counts once, with the final status, and its duration
+// includes the backoff. Each redirect hop counts on its own: a blob GET
+// redirected to object storage counts as fetch/blob with 307, then as
+// other/other with the storage host. Token requests of an oras auth.Client
+// with a TokenFetcher go through the fetcher's own client and are not
+// counted; without a TokenFetcher they count as other/other.
+//
+// Only an oras *auth.Client or an *http.Client base client is instrumented,
+// through a copy, so the client passed in stays as it was.
+func WithMeterProvider(mp metric.MeterProvider) Option {
+	return OptionFunc(func(resolver *CachingResolver) {
+		resolver.meterProvider = mp
+	})
+}
+
+// WithTracerProvider starts a client span for each round trip of the base
+// client, with the same scope as [WithMeterProvider]: retries share one span,
+// each redirect hop gets its own. A nil provider starts no spans.
+func WithTracerProvider(tp trace.TracerProvider) Option {
+	return OptionFunc(func(resolver *CachingResolver) {
+		resolver.tracerProvider = tp
 	})
 }

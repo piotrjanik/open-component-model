@@ -7,6 +7,8 @@ import (
 	"time"
 
 	ociImageSpecV1 "github.com/opencontainers/image-spec/specs-go/v1"
+	"go.opentelemetry.io/otel/metric"
+	"go.opentelemetry.io/otel/trace"
 
 	"ocm.software/open-component-model/bindings/go/oci/internal/introspection"
 	componentConfig "ocm.software/open-component-model/bindings/go/oci/spec/config/component"
@@ -80,6 +82,16 @@ type Options struct {
 	// RemotePolicy controls whether the upstream registry is contacted
 	// on a cache hit. Defaults to [RemotePolicyIfNotPresent].
 	RemotePolicy RemotePolicy
+
+	// MeterProvider receives the cache metrics. nil records nothing. A
+	// [BlobCache] registers a callback for its size on this provider and
+	// never removes it, so build one cache per provider for the life of
+	// the process. The reported size is approximate: an entry that expires
+	// while it is re-added is not counted.
+	MeterProvider metric.MeterProvider
+
+	// TracerProvider receives the cache spans. nil records nothing.
+	TracerProvider trace.TracerProvider
 }
 
 // noExpiry is an [Options.TTL] that disables time-based expiry.

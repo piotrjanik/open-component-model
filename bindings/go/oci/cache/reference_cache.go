@@ -18,6 +18,7 @@ import (
 	"github.com/hashicorp/golang-lru/v2/expirable"
 	ociImageSpecV1 "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/oras-project/oras-go/v3/registry/remote/properties"
+	"go.opentelemetry.io/otel/attribute"
 	"golang.org/x/sync/singleflight"
 
 	"ocm.software/open-component-model/bindings/go/runtime"
@@ -83,6 +84,7 @@ type ReferenceCache struct {
 	opts   Options
 	logger *slog.Logger
 	lru    *expirable.LRU[referenceKey, referenceEntry]
+	tel    *telemetry
 
 	// mu serialises per-namespace snapshot rewrites so concurrent Add
 	// calls for the same namespace do not interleave file writes.
@@ -137,6 +139,9 @@ func NewReferenceCache(opts Options) (*ReferenceCache, error) {
 		opts:                      opts,
 		logger:                    slog.Default().With(slog.String("dir", opts.Dir)),
 		namespacesWithEvictedRefs: make(map[string]struct{}),
+	}
+	if c.tel, err = newTelemetry(opts.MeterProvider, opts.TracerProvider); err != nil {
+		return nil, fmt.Errorf("refcache: %w", err)
 	}
 	c.lru = expirable.NewLRU(
 		opts.MaxEntries,
@@ -246,6 +251,23 @@ func (c *ReferenceCache) Resolve(ctx context.Context, upstream Resolver, ref pro
 	if c == nil {
 		return upstream.Resolve(ctx, ref.GetReference())
 	}
+	ctx, span := c.tel.tracer.Start(ctx, SpanReferenceResolve)
+	defer span.End()
+	result := ResultMiss
+	desc, err := c.resolve(ctx, upstream, ref, &result)
+	if err != nil {
+		failSpan(span, err)
+		return ociImageSpecV1.Descriptor{}, err
+	}
+	span.SetAttributes(append(descriptorAttrs(desc), attribute.String(AttrCacheResult, result))...)
+	c.tel.recordLookup(ctx, result)
+	return desc, nil
+}
+
+// resolve does the work of [ReferenceCache.Resolve]. It sets *result to
+// [ResultHit] when the LRU had the descriptor and leaves it as is when
+// upstream was called.
+func (c *ReferenceCache) resolve(ctx context.Context, upstream Resolver, ref properties.Reference, result *string) (ociImageSpecV1.Descriptor, error) {
 	k := c.buildKey(ref)
 	servableFromCache := c.opts.RemotePolicy == RemotePolicyIfNotPresent && ref.ValidateDigest() == nil
 	if servableFromCache {
@@ -254,6 +276,7 @@ func (c *ReferenceCache) Resolve(ctx context.Context, upstream Resolver, ref pro
 				slog.String("namespace", k.namespace),
 				slog.String("reference", k.reference),
 				slog.String("digest", v.Descriptor.Digest.String()))
+			*result = ResultHit
 			return v.Descriptor, nil
 		}
 	}
@@ -268,10 +291,12 @@ func (c *ReferenceCache) Resolve(ctx context.Context, upstream Resolver, ref pro
 	}
 	// Collapse concurrent misses (or calls that must reach upstream) for
 	// the same key into one upstream round-trip.
+	// Followers share the leader's result: a hit when the leader found the
+	// entry on its second check, otherwise a miss.
 	v, err, _ := c.sf.Do(k.namespace+"\x00"+ref.GetReference(), func() (any, error) {
 		if servableFromCache {
 			if v, ok := c.lru.Get(k); ok {
-				return v.Descriptor, nil
+				return lookup{desc: v.Descriptor, result: ResultHit}, nil
 			}
 		}
 		desc, err := upstream.Resolve(ctx, ref.GetReference())
@@ -279,12 +304,14 @@ func (c *ReferenceCache) Resolve(ctx context.Context, upstream Resolver, ref pro
 			return ociImageSpecV1.Descriptor{}, err
 		}
 		c.Add(ref, desc)
-		return desc, nil
+		return lookup{desc: desc, result: ResultMiss}, nil
 	})
 	if err != nil {
 		return ociImageSpecV1.Descriptor{}, err
 	}
-	return v.(ociImageSpecV1.Descriptor), nil
+	l := v.(lookup)
+	*result = l.result
+	return l.desc, nil
 }
 
 // markNamespaceWithEvictedRef records namespace as having at least one

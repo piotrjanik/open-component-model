@@ -219,6 +219,81 @@ On a cluster where namespaces MUST NOT read each other's blobs, use `Always`. Ev
 the registry with the credentials of the requesting object.
 {{< /callout >}}
 
+## Metrics and Traces
+
+The caches and the registry client record OpenTelemetry metrics and spans. They only use the OpenTelemetry API. The
+program that embeds them sets up the SDK and the exporters and passes in a meter provider and a tracer provider.
+Without providers, nothing is recorded and nothing costs time.
+
+{{< callout context="note" title="Where the data shows up" >}}
+The CLI passes no providers yet, so it records nothing. The controller exports the metrics on its metrics endpoint,
+see [Metrics and Traces in the Controller]({{< relref "docs/concepts/ocm-controllers.md#metrics-and-traces" >}}).
+{{< /callout >}}
+
+### Metrics
+
+| Name                              | Instrument                 | Unit         | Attributes                                                                                          |
+|-----------------------------------|----------------------------|--------------|-----------------------------------------------------------------------------------------------------|
+| `ocm.oci.cache.blob.fetches`      | Counter                    | `{fetch}`    | `kind`, `result`                                                                                    |
+| `ocm.oci.cache.blob.evictions`    | Counter                    | `{eviction}` | none                                                                                                |
+| `ocm.oci.cache.blob.size`         | Observable up-down counter | `By`         | none                                                                                                |
+| `ocm.oci.cache.blob.entries`      | Observable up-down counter | `{entry}`    | none                                                                                                |
+| `ocm.oci.cache.reference.lookups` | Counter                    | `{lookup}`   | `result`                                                                                            |
+| `ocm.oci.registry.requests`       | Counter                    | `{request}`  | `operation`, `target`, `http.response.status_code`, `server.address`, `error.type`                  |
+| `http.client.request.duration`    | Histogram                  | `s`          | the default attributes of the OpenTelemetry HTTP client instrumentation, plus `operation`, `target` |
+
+Prometheus shows the two observable up-down counters as gauges.
+
+- `ocm.oci.cache.blob.fetches` counts each blob cache fetch that returns without an error.
+- `ocm.oci.cache.blob.evictions` counts the entries the blob cache removes: because the entry limit is reached, the
+  time to live is over, or the file is missing.
+- `ocm.oci.cache.blob.size` is the size of all blob cache entries in bytes. The value is approximate: an entry that
+  expires at the moment it is added again is not counted.
+- `ocm.oci.cache.blob.entries` is the number of blob cache entries.
+- `ocm.oci.cache.reference.lookups` counts each reference cache resolve that returns without an error.
+- `ocm.oci.registry.requests` counts the HTTP requests sent to OCI registries. It equals the count of the
+  `http.client.request.duration` histogram.
+
+| Attribute                   | Values                                                                                                                                          |
+|-----------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------|
+| `kind`                      | `metadata` for a blob that the [admission rules](#admission-rules) allow, `blob` for any other blob                                             |
+| `result`                    | `hit`: served from the cache. `miss`: fetched from the registry. `bypass` (blob cache only): not admitted, or larger than the maximum blob size |
+| `operation`                 | `resolve` (HEAD), `fetch` (GET), `push` (PUT, POST, PATCH), `tags` (tag list), `other`                                                          |
+| `target`                    | `manifest`, `blob`, `other`                                                                                                                     |
+| `http.response.status_code` | The HTTP status code of the response                                                                                                            |
+| `server.address`            | The host the request was sent to                                                                                                                |
+| `error.type`                | Set instead of `http.response.status_code` when the request got no response                                                                     |
+
+What one count means:
+
+- Under the `Always` [remote policy](#remote-policy), a blob cache fetch counts as `hit` only after the registry
+  confirmed access.
+- Tags always go to the registry, and so does every reference under `Always`. These lookups always count as `miss`,
+  so the hit ratio of `ocm.oci.cache.reference.lookups` covers digest references only.
+- Concurrent fetches of the same blob share one download, but each of them counts as `miss`.
+- A request that is [retried]({{< relref "http-client.md" >}}) counts once, with its final status code. Its duration
+  includes the wait between the attempts.
+- Each redirect counts on its own. A blob download that the registry redirects to object storage counts as `fetch` and
+  `blob` with status `307`, then as `other` and `other` with the storage host as `server.address`.
+- The token requests of the registry authentication are not counted.
+- Metrics carry no digest, repository, or component name, so the number of series stays small. These values go on
+  spans only.
+
+### Spans
+
+| Span                             | Created for                                                     | Attributes                                                              |
+|----------------------------------|-----------------------------------------------------------------|-------------------------------------------------------------------------|
+| `BlobCache.Fetch`                | Each blob cache fetch                                           | `cache.result`, `oci.digest`, `oci.media_type`                          |
+| `ReferenceCache.Resolve`         | Each reference cache resolve                                    | `cache.result`, and `oci.digest`, `oci.media_type` once known           |
+| `Repository.GetComponentVersion` | Reading a component version from an OCI repository              | `ocm.component.name`, `ocm.component.version`                           |
+| `Repository.ReadDescriptor`      | Reading the component descriptor                                | `oci.digest`, `oci.media_type` when known                               |
+| `Repository.GetLocalResource`    | Getting a local resource                                        | `ocm.component.name`, `ocm.component.version`                           |
+| `HTTP <METHOD>`, e.g. `HTTP GET` | Each HTTP request to a registry, with the same scope as a count | the default attributes of the OpenTelemetry HTTP client instrumentation |
+
+`cache.result` takes the same values as the metric attribute `result`. A span ends when its method returns.
+`Repository.GetLocalResource` returns the resource before its content is read, so the cache and HTTP spans of the read
+start after it has ended and appear as its late children.
+
 ## Clearing the Cache
 
 It is safe to delete `<tempFolder>/ocm-oci-cas` and `<tempFolder>/ocm-oci-refcache` at any time when no OCM process

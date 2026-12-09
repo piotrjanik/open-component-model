@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 
+	"go.opentelemetry.io/otel/attribute"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"ocm.software/open-component-model/bindings/go/credentials"
@@ -12,7 +13,9 @@ import (
 	v2 "ocm.software/open-component-model/bindings/go/descriptor/v2"
 	"ocm.software/open-component-model/bindings/go/kubernetes/controller/internal/resolution"
 	"ocm.software/open-component-model/bindings/go/kubernetes/controller/internal/setup"
+	"ocm.software/open-component-model/bindings/go/kubernetes/controller/internal/telemetry"
 	"ocm.software/open-component-model/bindings/go/kubernetes/controller/pkg/configuration"
+	"ocm.software/open-component-model/bindings/go/oci"
 	ociaccess "ocm.software/open-component-model/bindings/go/oci/spec/access"
 	"ocm.software/open-component-model/bindings/go/plugin/manager"
 	"ocm.software/open-component-model/bindings/go/repository"
@@ -109,19 +112,10 @@ func ResolveReferencePath(
 	for i, refIdentity := range referencePath {
 		logger.V(1).Info("resolving reference", "step", i+1, "identity", refIdentity)
 
-		matchedRef := findMatchingReference(currentDesc, refIdentity)
-		if matchedRef == nil {
-			return nil, nil, fmt.Errorf("component reference with identity %v not found in component %s:%s at reference path step %d",
-				refIdentity, currentDesc.Component.Name, currentDesc.Component.Version, i+1)
-		}
-
-		refDesc, err := resolver.GetComponentVersion(ctx, opts,
-			resolution.Verification{Digest: extractDigest(matchedRef)},
-			matchedRef.Component, matchedRef.Version)
+		refDesc, err := resolveReferenceStep(ctx, resolver, currentDesc, refIdentity, i+1, opts)
 		if err != nil {
 			if !errors.Is(err, resolution.ErrNotSafelyDigestible) {
-				return nil, nil, fmt.Errorf("failed to get referenced component version %s:%s: %w",
-					matchedRef.Component, matchedRef.Version, err)
+				return nil, nil, err
 			}
 
 			errsNotSafelyDigestible = errors.Join(errsNotSafelyDigestible, err)
@@ -131,6 +125,46 @@ func ResolveReferencePath(
 	}
 
 	return currentDesc, opts.RepositorySpec, errsNotSafelyDigestible
+}
+
+// resolveReferenceStep resolves the reference of currentDesc that matches refIdentity. Its own span lets a
+// trace show which step of a long reference path was slow. A component version that is not safely digestible
+// is returned with its ErrNotSafelyDigestible error and does not fail the span: the walk goes on.
+func resolveReferenceStep(
+	ctx context.Context,
+	resolver *resolution.Resolver,
+	currentDesc *descriptor.Descriptor,
+	refIdentity runtime.Identity,
+	step int,
+	opts *resolution.Options,
+) (_ *descriptor.Descriptor, err error) {
+	ctx, span := telemetry.Tracer().Start(ctx, telemetry.SpanReferencePathStep)
+	defer span.End()
+	defer func() {
+		if !errors.Is(err, resolution.ErrNotSafelyDigestible) {
+			telemetry.FailSpan(span, err)
+		}
+	}()
+
+	matchedRef := findMatchingReference(currentDesc, refIdentity)
+	if matchedRef == nil {
+		return nil, fmt.Errorf("component reference with identity %v not found in component %s:%s at reference path step %d",
+			refIdentity, currentDesc.Component.Name, currentDesc.Component.Version, step)
+	}
+	span.SetAttributes(
+		attribute.String(oci.AttrComponentName, matchedRef.Component),
+		attribute.String(oci.AttrComponentVersion, matchedRef.Version),
+	)
+
+	refDesc, err := resolver.GetComponentVersion(ctx, opts,
+		resolution.Verification{Digest: extractDigest(matchedRef)},
+		matchedRef.Component, matchedRef.Version)
+	if err != nil && !errors.Is(err, resolution.ErrNotSafelyDigestible) {
+		return nil, fmt.Errorf("failed to get referenced component version %s:%s: %w",
+			matchedRef.Component, matchedRef.Version, err)
+	}
+
+	return refDesc, err
 }
 
 func findMatchingReference(desc *descriptor.Descriptor, identity runtime.Identity) *descriptor.Reference {

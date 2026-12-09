@@ -15,6 +15,7 @@ import (
 	_ "k8s.io/client-go/plugin/pkg/client/auth"
 
 	"github.com/go-logr/logr"
+	"go.opentelemetry.io/otel"
 	apiresource "k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -291,13 +292,18 @@ func main() {
 	// Plugins use object config so they need to be request based.
 	pluginLogger := slog.New(logr.ToSlogHandler(setupLog))
 	// The blob cache owns its directory on disk, so the per-request plugin managers share one instance.
-	blobCache, err := setup.NewBlobCache("", ociCacheConfig)
+	// The OCI read path metrics go to the controller-runtime registry, so the metrics endpoint serves them.
+	meterProvider := setup.MustNewMeterProvider(metrics.Registry, setupLog)
+	tracerProvider := otel.GetTracerProvider()
+	blobCache, err := setup.NewBlobCache("", ociCacheConfig,
+		setup.WithMeterProvider(meterProvider), setup.WithTracerProvider(tracerProvider))
 	if err != nil {
 		setupLog.Error(err, "failed to create OCI blob cache")
 		os.Exit(1)
 	}
 	newPluginManager := func(ctx context.Context, cfg *genericv1.Config) (*manager.PluginManager, error) {
-		return setup.NewPluginManager(ctx, cfg, pluginLogger, setup.WithBlobCache(blobCache))
+		return setup.NewPluginManager(ctx, cfg, pluginLogger, setup.WithBlobCache(blobCache),
+			setup.WithMeterProvider(meterProvider), setup.WithTracerProvider(tracerProvider))
 	}
 
 	if _, err := newPluginManager(ctx, nil); err != nil {

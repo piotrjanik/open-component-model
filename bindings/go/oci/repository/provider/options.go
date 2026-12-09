@@ -1,6 +1,9 @@
 package provider
 
 import (
+	"go.opentelemetry.io/otel/metric"
+	"go.opentelemetry.io/otel/trace"
+
 	httpv1alpha1 "ocm.software/open-component-model/bindings/go/http/spec/config/v1alpha1"
 	"ocm.software/open-component-model/bindings/go/oci/cache"
 	ocicachev1alpha1 "ocm.software/open-component-model/bindings/go/oci/spec/config/cache/v1alpha1"
@@ -54,6 +57,14 @@ type Options struct {
 	// BlobCache, when non-nil, is used instead of building a blob cache from
 	// BlobCacheOptions, so callers that create many providers can share one.
 	BlobCache *cache.BlobCache
+
+	// MeterProvider receives the metrics of the caches and the registry
+	// requests. nil records nothing.
+	MeterProvider metric.MeterProvider
+
+	// TracerProvider receives the spans of the caches, the registry requests,
+	// and the repository reads. nil records nothing.
+	TracerProvider trace.TracerProvider
 }
 
 type Option func(*Options)
@@ -130,6 +141,24 @@ func WithBlobCache(bc *cache.BlobCache) Option {
 func WithReferenceCacheOptions(opts *cache.Options) Option {
 	return func(o *Options) {
 		o.ReferenceCacheOptions = opts
+	}
+}
+
+// WithMeterProvider records the metrics of the caches the provider builds and
+// of its registry requests on mp. A provider set in the cache options wins,
+// and a cache passed with [WithBlobCache] keeps its own.
+func WithMeterProvider(mp metric.MeterProvider) Option {
+	return func(o *Options) {
+		o.MeterProvider = mp
+	}
+}
+
+// WithTracerProvider records the spans of the caches the provider builds, of
+// its registry requests, and of the repository reads on tp. A provider set in
+// the cache options wins, and a cache passed with [WithBlobCache] keeps its own.
+func WithTracerProvider(tp trace.TracerProvider) Option {
+	return func(o *Options) {
+		o.TracerProvider = tp
 	}
 }
 

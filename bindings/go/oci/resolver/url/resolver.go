@@ -11,6 +11,8 @@ import (
 
 	"github.com/oras-project/oras-go/v3/registry/remote"
 	"github.com/oras-project/oras-go/v3/registry/remote/errcode"
+	"go.opentelemetry.io/otel/metric"
+	"go.opentelemetry.io/otel/trace"
 
 	ocmhttp "ocm.software/open-component-model/bindings/go/http"
 	httpv1alpha1 "ocm.software/open-component-model/bindings/go/http/spec/config/v1alpha1"
@@ -31,6 +33,10 @@ func New(opts ...Option) (*CachingResolver, error) {
 
 	if resolver.baseURL == "" {
 		return nil, fmt.Errorf("base URL must be set")
+	}
+
+	if err := resolver.instrumentBaseClient(); err != nil {
+		return nil, err
 	}
 
 	return resolver, nil
@@ -75,6 +81,13 @@ type CachingResolver struct {
 	// [CachingResolver.SetReferenceCache], with the same concurrency
 	// contract as blobCache.
 	referenceCache atomic.Pointer[cache.ReferenceCache]
+
+	// meterProvider and tracerProvider instrument the base client; see
+	// [WithMeterProvider]. Nil means no-op.
+	meterProvider  metric.MeterProvider
+	tracerProvider trace.TracerProvider
+	// requests is the MetricRegistryRequests counter created in New.
+	requests metric.Int64Counter
 }
 
 // SetBlobCache configures manifest caching for subsequently returned stores,
@@ -89,8 +102,10 @@ func (resolver *CachingResolver) SetReferenceCache(c *cache.ReferenceCache) {
 	resolver.referenceCache.Store(c)
 }
 
+// SetClient sets the base client for subsequently created stores. With a
+// meter or tracer provider set, it is instrumented as in [New].
 func (resolver *CachingResolver) SetClient(client remote.Client) {
-	resolver.baseClient = client
+	resolver.baseClient = resolver.instrument(client)
 }
 
 func (resolver *CachingResolver) BasePath() string {

@@ -9,6 +9,8 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/hashicorp/golang-lru/v2/expirable"
@@ -16,6 +18,8 @@ import (
 	ociImageSpecV1 "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/oras-project/oras-go/v3/content"
 	"github.com/oras-project/oras-go/v3/registry/remote/properties"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/sync/singleflight"
 )
 
@@ -62,6 +66,14 @@ type BlobCache struct {
 	opts   Options
 	logger *slog.Logger
 	lru    *expirable.LRU[digest.Digest, blobEntry]
+	tel    *telemetry
+
+	// total is the bytes of all entries in lru. It is added in [BlobCache.add]
+	// and subtracted in [BlobCache.onEvict].
+	total atomic.Int64
+	// addMu makes the presence check and the insert in [BlobCache.add] one
+	// step, so concurrent adds of one digest count its size once.
+	addMu sync.Mutex
 
 	// served records which repository served which blob, as the qualified
 	// reference of the blob. It is only set under [RemotePolicyAlways] and bounds
@@ -101,6 +113,9 @@ func NewBlobCache(opts Options) (*BlobCache, error) {
 	}
 
 	c := &BlobCache{opts: opts, logger: slog.Default().With(slog.String("dir", opts.Dir))}
+	if c.tel, err = newTelemetry(opts.MeterProvider, opts.TracerProvider); err != nil {
+		return nil, fmt.Errorf("blobcache: %w", err)
+	}
 	c.lru = expirable.NewLRU(opts.MaxEntries, c.onEvict, opts.TTL)
 	if opts.RemotePolicy == RemotePolicyAlways {
 		c.served, err = NewReferenceCache(Options{
@@ -120,7 +135,7 @@ func NewBlobCache(opts Options) (*BlobCache, error) {
 	}
 	totalSize := int64(0)
 	for _, e := range existing {
-		c.lru.Add(e.digest, blobEntry{path: e.path, size: e.size})
+		c.add(e.digest, blobEntry{path: e.path, size: e.size})
 		totalSize += e.size
 	}
 	if len(existing) > 0 {
@@ -128,6 +143,9 @@ func NewBlobCache(opts Options) (*BlobCache, error) {
 			slog.Int("count", len(existing)),
 			slog.Duration("duration", time.Since(startScan)),
 			slog.Int64("size", totalSize))
+	}
+	if err := c.observeState(); err != nil {
+		return nil, fmt.Errorf("blobcache: %w", err)
 	}
 	return c, nil
 }
@@ -213,7 +231,7 @@ func (c *BlobCache) populate(ctx context.Context, dgst digest.Digest, size int64
 		}
 		return false, fmt.Errorf("blobcache: short read: got %d, want %d", n, size)
 	}
-	c.lru.Add(dgst, blobEntry{path: path, size: n})
+	c.add(dgst, blobEntry{path: path, size: n})
 	c.logger.DebugContext(ctx, "blobcache: populated",
 		slog.String("digest", dgst.String()), slog.Int64("size", n))
 	return true, nil
@@ -238,7 +256,30 @@ func (c *BlobCache) populate(ctx context.Context, dgst digest.Digest, size int64
 // every caller proves access with its own upstream: a cache hit requires
 // that its repository served the blob before and that Exists passes, and
 // any other call is not collapsed but fetched by the caller itself.
+//
+// Each Fetch that returns without error counts one [MetricBlobFetches] with
+// its [AttrResult]. Each Fetch runs in a [SpanBlobFetch] span, which ends when
+// Fetch returns, not when the reader is closed. A nil c records nothing.
 func (c *BlobCache) Fetch(ctx context.Context, upstream ReadOnlyRepository, target ociImageSpecV1.Descriptor) (io.ReadCloser, error) {
+	if c == nil {
+		return upstream.Fetch(ctx, target)
+	}
+	ctx, span := c.tel.tracer.Start(ctx, SpanBlobFetch, trace.WithAttributes(descriptorAttrs(target)...))
+	defer span.End()
+	result := ResultBypass
+	rc, err := c.fetch(ctx, upstream, target, &result)
+	if err != nil {
+		failSpan(span, err)
+		return nil, err
+	}
+	span.SetAttributes(attribute.String(AttrCacheResult, result))
+	c.tel.recordFetch(ctx, target, result)
+	return rc, nil
+}
+
+// fetch implements [BlobCache.Fetch]. It sets *result to the [AttrResult] of
+// a hit or a miss and leaves it as is when the cache does not admit target.
+func (c *BlobCache) fetch(ctx context.Context, upstream ReadOnlyRepository, target ociImageSpecV1.Descriptor, result *string) (io.ReadCloser, error) {
 	if c == nil || !c.Accept(target) {
 		return upstream.Fetch(ctx, target)
 	}
@@ -251,10 +292,11 @@ func (c *BlobCache) Fetch(ctx context.Context, upstream ReadOnlyRepository, targ
 	}
 
 	if c.opts.RemotePolicy == RemotePolicyAlways {
-		return c.fetchAlways(ctx, upstream, target)
+		return c.fetchAlways(ctx, upstream, target, result)
 	}
 
 	if f := c.cached(ctx, target); f != nil {
+		*result = ResultHit
 		return f, nil
 	}
 
@@ -267,8 +309,10 @@ func (c *BlobCache) Fetch(ctx context.Context, upstream ReadOnlyRepository, targ
 	//
 	// We use DoChan instead of Do so that each caller can return on its
 	// own context cancellation while the shared fetch continues for any
-	// remaining waiters. The fetch itself runs under context.Background
-	// so it is not tied to any single caller's lifetime.
+	// remaining waiters. The fetch itself runs under context.WithoutCancel
+	// so it is not tied to any single caller's lifetime. It keeps the
+	// caller's trace: the registry span of a miss hangs under the leader's
+	// [SpanBlobFetch] span.
 	//
 	// Trade-off: if every caller cancels before the fetch completes the
 	// upstream round-trip continues to completion with no one to receive
@@ -276,7 +320,7 @@ func (c *BlobCache) Fetch(ctx context.Context, upstream ReadOnlyRepository, targ
 	// MaxBlobSize, registry upstreams with their own timeouts) that is
 	// acceptable. A ref-counted shared context that cancels when the
 	// last waiter leaves would be the more principled alternative.
-	fetchCtx := context.Background()
+	fetchCtx := context.WithoutCancel(ctx)
 	ch := c.sf.DoChan(target.Digest.String(), func() (any, error) {
 		// singleflight only collapses calls that overlap in time: a caller
 		// whose lookup above missed just before the previous flight
@@ -309,6 +353,9 @@ func (c *BlobCache) Fetch(ctx context.Context, upstream ReadOnlyRepository, targ
 			c.logger.DebugContext(ctx, "blobcache: singleflight: result shared across concurrent callers",
 				slog.String("digest", target.Digest.String()))
 		}
+		// A miss also when the leader found the blob on its re-check: this
+		// caller missed on its own lookup.
+		*result = ResultMiss
 		return io.NopCloser(bytes.NewReader(res.Val.([]byte))), nil
 	}
 }
@@ -319,7 +366,8 @@ func (c *BlobCache) Fetch(ctx context.Context, upstream ReadOnlyRepository, targ
 // the caller controls can claim to hold any digest. Any other caller fetches the
 // blob itself, not collapsed with others, so it only ever gets bytes its own
 // repository served and that match the digest.
-func (c *BlobCache) fetchAlways(ctx context.Context, upstream ReadOnlyRepository, target ociImageSpecV1.Descriptor) (io.ReadCloser, error) {
+// It sets [ResultHit] only after the access check passed.
+func (c *BlobCache) fetchAlways(ctx context.Context, upstream ReadOnlyRepository, target ociImageSpecV1.Descriptor, result *string) (io.ReadCloser, error) {
 	blobRef, err := upstream.ParseReference(target.Digest.String())
 	if err != nil {
 		return nil, fmt.Errorf("blobcache: identify repository of %s: %w", target.Digest, err)
@@ -334,6 +382,7 @@ func (c *BlobCache) fetchAlways(ctx context.Context, upstream ReadOnlyRepository
 			if err := c.verifyRemoteAccess(ctx, upstream, target); err != nil {
 				return nil, errors.Join(err, f.Close())
 			}
+			*result = ResultHit
 			return f, nil
 		}
 	}
@@ -347,6 +396,7 @@ func (c *BlobCache) fetchAlways(ctx context.Context, upstream ReadOnlyRepository
 		// writing a record rewrites the snapshot of its repository.
 		c.served.Add(blobRef, ociImageSpecV1.Descriptor{Digest: target.Digest})
 	}
+	*result = ResultMiss
 	return io.NopCloser(bytes.NewReader(data)), nil
 }
 
@@ -400,7 +450,10 @@ func (c *BlobCache) verifyRemoteAccess(ctx context.Context, upstream content.Rea
 // onEvict is the LRU's eviction callback. It removes the on-disk file
 // for the evicted entry. Errors are logged at WARN — eviction must
 // not block.
+// It runs under the LRU lock, so its bookkeeping is limited to atomic adds.
 func (c *BlobCache) onEvict(dgst digest.Digest, e blobEntry) {
+	c.total.Add(-e.size)
+	c.tel.recordEviction()
 	if err := removeQuiet(e.path); err != nil {
 		c.logger.Warn("blobcache: evict file remove failed",
 			slog.String("digest", dgst.String()),

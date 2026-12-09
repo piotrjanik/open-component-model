@@ -231,6 +231,30 @@ the next retry, which backs off up to 5 minutes. Grant access before you create 
 Reviews are not cached. The histogram `ocm_system_ocm_k8s_toolkit_access_review_duration_seconds` measures every
 review, with the labels `controller`, `verb`, `resource` and `result` (`allowed`, `denied` or `error`).
 
+## Metrics and Traces
+
+The controller exports the metrics of its OCI blob cache and of its registry requests on its metrics endpoint, next
+to its other `ocm_system_*` series:
+
+| Series                                            | Type      | Labels                                                                                          |
+|---------------------------------------------------|-----------|-------------------------------------------------------------------------------------------------|
+| `ocm_system_ocm_oci_cache_blob_fetches_total`     | Counter   | `kind`, `result`                                                                                |
+| `ocm_system_ocm_oci_cache_blob_evictions_total`   | Counter   | none                                                                                            |
+| `ocm_system_ocm_oci_cache_blob_size_bytes`        | Gauge     | none                                                                                            |
+| `ocm_system_ocm_oci_cache_blob_entries`           | Gauge     | none                                                                                            |
+| `ocm_system_ocm_oci_registry_requests_total`      | Counter   | `operation`, `target`, `http_response_status_code`, `server_address`, `error_type`              |
+| `ocm_system_http_client_request_duration_seconds` | Histogram | the default labels of the OpenTelemetry HTTP client instrumentation, plus `operation`, `target` |
+
+The controller uses no reference cache, so the reference lookup metric does not appear. For the meaning of each
+metric, its label values, and what one count means, see
+[Caching]({{< relref "docs/reference/configuration/caching.md#metrics-and-traces" >}}).
+
+The controller also creates spans: `Resolver.GetComponentVersion` for each component version it resolves,
+`ResolveReferencePath.Step` for each step of a reference path, and `Deployer.DownloadResource` for the download of a
+Deployer's resource. All three carry `ocm.component.name` and `ocm.component.version`. Together with the cache and
+registry spans below them, they show how much of a slow reconciliation is spent in the registry and how much in the
+cache. The controller sets up no trace exporter yet, so the spans are not exported.
+
 ## Additional Status Fields
 
 The `Resource` object supports `additionalStatusFields`, a map of field names to [CEL](https://github.com/google/cel-spec) expressions evaluated against the resource descriptor:
